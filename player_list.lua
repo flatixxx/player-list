@@ -4,7 +4,7 @@
 
 ]]
 
-local PLAYER_LIST_VERSION = "1.0.2"
+local PLAYER_LIST_VERSION = "1.0.3"
 local check_version
 do
     local base = "https://raw.githubusercontent.com/flatixxx/player-list/refs/heads/main/"
@@ -103,6 +103,7 @@ end
 local loc = qLocalization.new({
     roster = { "Roster", "Состав" },
     stats = { "Statistics", "Статистика" },
+    unassigned = { "Unassigned", "Без команды" },
     king = { "The Hidden King", "Тайный Король" },
     mother = { "The Archmother", "Архиматерь" },
     own = { " (you)", " (вы)" },
@@ -181,7 +182,8 @@ local function aggregate(rows, requested)
 end
 
 local function clean(name)
-    return (name or ""):gsub("[%z\1-\31\127]", ""):gsub("##", "# "):gsub("^ +", ""):gsub(" +$", "")
+    if type(name) ~= "string" then return "" end
+    return (name:gsub("[%z\1-\31\127]", ""):gsub("##", "# "):gsub("^ +", ""):gsub(" +$", ""))
 end
 
 local menu_font = Render.LoadFont("Museo Sans Cyrl 500", Enum.FontCreate.FONTFLAG_ANTIALIAS, 500)
@@ -197,59 +199,174 @@ local function short_name(name, own)
     return short
 end
 
-local function read_name(i, names)
-    local bar = panorama.get_panel_by_id("TopBarPlayer" .. i)
-    if not bar then return end
-    local icon = bar:find_child_traverse("HeroImage")
-    local hero = icon and icon:get_image_src():match("/heroes/([%w_]+)")
-    if not hero then return end
-    local label = bar:find_children_with_class_traverse("PlayerName")[1]
-    if not label then return end
-    hero = hero:gsub("_sm_psd$", ""):gsub("_psd$", ""):gsub("_sm$", "")
-    names[hero] = names[hero] == nil and clean(label:get_text()) or ""
+-- Only strings and numbers survive the scan. Never retain a panel or pawn.
+local function visible_panel(p)
+    return p and p:is_valid() and p:is_visible()
 end
 
-local function roster(previous)
-    local players, order, known, missing = {}, {}, {}, false
-    local me = entity_list.local_pawn()
-    local own = me and me:valid() and me:get_index()
-    if player_stats and player_stats.all then
-        for _, row in ipairs(player_stats.all()) do
-            if row.entity and row.entity:valid() then
-                known[row.entity:get_index()] = clean(row.name)
-            end
-        end
-    end
-    for _, pawn in ipairs(entity_list.by_class_name("C_CitadelPlayerPawn")) do
-        if pawn:valid() then
-            local team, hero = pawn.m_iTeamNum, pawn:get_name()
-            if (team == 2 or team == 3) and hero and hero ~= "" and hero ~= "hero_targetdummy" then
-                local id = pawn.get_account_id and pawn:get_account_id() or 0
-                if id == 0 then
-                    local ctrl = pawn:get_player_controller()
-                    local steam = ctrl and ctrl:valid() and tonumber(tostring(ctrl.m_steamID))
-                    if steam then id = steam - 76561197960265728 end
-                end
-                local index = pawn:get_index()
-                if id <= 0 or id > 4294967295 then id = -index - 1 end
-                if not players[id] then
-                    local image = (HERO_LIB.fix_hero_names[hero] or hero):gsub("^hero_", "")
-                    local old = previous[id]
-                    local name = known[index]
-                    if not name or name == "" then
-                        name = old and old.image == image and old.name or nil
+local function lobby_rows()
+    local rows = {}
+    if not (panorama and panorama.get_panel_by_panel_type) then return rows end
+    local page = panorama.get_panel_by_panel_type("CitadelPrivateLobbyPage")
+    if not visible_panel(page) then return rows end
+    for i, key in ipairs({"Team1Listing", "Team2Listing", "UnassignedListing"}) do
+        local list = page:find_child_traverse(key)
+        if visible_panel(list) then
+            for n, label in ipairs(list:find_children_with_id_traverse("FriendName")) do
+                if visible_panel(label) then
+                    local name = label:get_text()
+                    if name == "" then
+                        for _, child in ipairs(label:children()) do
+                            if visible_panel(child) and child:get_panel_type() == "Label" then
+                                name = child:get_text()
+                                if name ~= "" then break end
+                            end
+                        end
                     end
-                    if not name then missing = true end
-                    local short = old and old.name == name and old.own == (index == own) and old.short
-                    order[#order + 1] = id
-                    players[id] = { id = id, team = team, name = name, short = short or short_name(name or image, index == own),
-                        image = image, own = index == own, index = index }
+                    if clean(name) ~= "" then
+                        rows[#rows + 1] = { name = name, team = i + 1, player_slot = 100 * i + n }
+                    end
                 end
             end
         end
     end
-    table.sort(order, function(a, b) return players[a].index < players[b].index end)
-    return players, order, missing
+    return rows
+end
+
+-- Deadlock 27678042, pak01_dir.vpk. Only use known portrait resources.
+local portraits = {}
+for key in ([[
+archer artist astro baba bebop bookworm bull cadence chessmaster chrono
+deadpack digger doorman drifter druid engineer familiar fencer fortuna frank
+genericperson gigawatt graf gunslinger haze inferno kali kelvin lash magician
+mirage nano necro nurse operative priest punkgoat ratking rutger shiv
+skyrunner slork spectre sumo swan synth tengu thumper trapper unicorn
+vampirebat vandal viscous warden werewolf wraith wrecker yakuza yamato
+]]):gmatch("%S+") do
+    portraits[key] = "panorama/images/heroes/" .. key .. "_sm_psd.vtex_c"
+end
+portraits.hornet = "panorama/images/heroes/hornet_sm_png.vtex_c"
+
+-- These internal names differ from the artwork, even without HERO_LIB.
+local portrait_aliases = {
+    atlas = "bull", dynamo = "sumo", forge = "engineer", ghost = "spectre",
+    krill = "digger", orion = "archer", viper = "kali"
+}
+
+local function portrait_path(hero)
+    if type(hero) ~= "string" or hero == "" then return end
+    local key = hero:lower():gsub("^hero_", "")
+    local path = portraits[portrait_aliases[key] or key]
+    if path then return path end
+    local aliases = HERO_LIB and HERO_LIB.fix_hero_names
+    local fixed = aliases and (aliases[hero] or aliases["hero_" .. key] or aliases[key])
+    if type(fixed) == "string" then
+        key = fixed:lower():gsub("^hero_", "")
+        return portraits[portrait_aliases[key] or key]
+    end
+end
+
+local function roster(previous, current)
+    local players, order = {}, {}
+    local function add(id, team, name, own, slot, hero)
+        if not id then return end
+        local image = portrait_path(hero)
+        if players[id] then
+            players[id].image = players[id].image or image
+            return
+        end
+        local old = previous[id]
+        local fallback = clean(hero):gsub("^hero_", "")
+        local missing = hero ~= nil and (name == "" or name == hero or name == fallback)
+        if missing and old and not old.missing and (id > 0 or old.image == image) then
+            name, missing = old.name, false
+        end
+        if name == "" then name = fallback ~= "" and fallback or "#" .. tostring(slot or id) end
+        local short = old and old.name == name and old.own == own and old.short
+        players[id] = { id = id, team = team, name = name, own = own, image = image, hero = hero, missing = missing,
+            short = short or short_name(name, own), index = slot and slot >= 0 and slot or 99 }
+        order[#order + 1] = id
+    end
+    local private = current == 0 and lobby_rows() or {}
+    local world = #private == 0 and game_rules.get and game_rules.get()
+    local me = world and current == 0 and entity_list and entity_list.local_pawn()
+    local on_map = current > 0 or (me and me:valid())
+    local rows = on_map and player_stats and player_stats.all and player_stats.all() or private
+    local has_unknown = false
+    for _, row in ipairs(rows) do
+        local team, slot = row.team, row.player_slot
+        local id = tonumber(row.steam_id) or 0
+        if id >= 76561197960265728 then id = id - 76561197960265728 end
+        if id <= 0 or id > 4294967295 then
+            id = slot and slot >= 0 and -slot - 1 or nil
+        end
+        if id and (team == 2 or team == 3 or (team == 4 and not on_map)) and row.hero_name ~= "hero_targetdummy" then
+            local name = clean(row.name)
+            add(id, team, name, row.is_local == true, slot, row.hero_name or (on_map and "" or nil))
+            if id < 0 then has_unknown = true end
+        end
+    end
+    -- Before the first shot player_stats can be empty, including in practice.
+    local incomplete = #order < 12 or has_unknown
+    if on_map and incomplete and entity_list and world then
+        me = me or entity_list.local_pawn()
+        if me and me:valid() then
+            local own_index = me:get_index()
+            local taken, pending_pawns = {}, {}
+            for _, pawn in ipairs(entity_list.by_class_name("C_CitadelPlayerPawn")) do
+                if pawn:valid() then
+                    local team, hero = pawn.m_iTeamNum, pawn:get_name()
+                    if (team == 2 or team == 3) and hero and hero ~= "" and hero ~= "hero_targetdummy" then
+                        local index = pawn:get_index()
+                        local id = pawn.get_account_id and pawn:get_account_id() or 0
+                        local own = index == own_index
+                        if id <= 0 or id > 4294967295 then id = nil end
+                        -- Reserve exact account matches before considering anonymous pawns.
+                        if id and players[id] then
+                            taken[id] = true
+                            players[id].image = players[id].image or portrait_path(hero)
+                        else
+                            pending_pawns[#pending_pawns + 1] = {
+                                id = id, index = index, own = own, team = team, hero = hero
+                            }
+                        end
+                    end
+                end
+            end
+            local stats_count = #order
+            for _, pawn in ipairs(pending_pawns) do
+                local id, hero = pawn.id, pawn.hero
+                local image = portrait_path(hero)
+                local found
+                for j = 1, stats_count do
+                    local key = order[j]
+                    local row = players[key]
+                    if not taken[key] and (not id or key < 0) and row.team == pawn.team
+                        and row.own == pawn.own and (pawn.own or row.hero == hero or (image and row.image == image)) then
+                        found = j
+                        break
+                    end
+                end
+                if found then
+                    local key = order[found]
+                    local entry = players[key]
+                    if id and not players[id] then
+                        players[key], players[id], entry.id, order[found] = nil, entry, id, id
+                    end
+                    taken[entry.id] = true
+                    entry.image = entry.image or image
+                else
+                    add(id or -10000 - pawn.index, pawn.team, clean(hero):gsub("^hero_", ""),
+                        pawn.own, 1000 + pawn.index, hero)
+                end
+            end
+        end
+    end
+    table.sort(order, function(a, b)
+        if players[a].index == players[b].index then return a < b end
+        return players[a].index < players[b].index
+    end)
+    return players, order, incomplete
 end
 
 local tab = Menu.Create("Player List", "", "Player List", "Main")
@@ -266,8 +383,8 @@ end
 local players, order, history, fetched = {}, {}, {}, {}
 local selected, match, pending, message, error_code
 local attempted, auto_due = {}, false
-local next_check, retry, opened, lookup = 0, 0, false, nil
-local texts, icons, shown, tips, blocked = {}, {}, {}, {}, {}
+local next_check, retry, opened, ready_at = 0, 0, false, nil
+local texts, shown, tips, blocked = {}, {}, {}, {}
 local update, redraw, view
 local function visible(widget, value)
     if shown[widget] == value then return end
@@ -293,10 +410,25 @@ local function caption(widget, text)
     texts[widget] = text
 end
 
-local function portrait(widget, hero)
-    if icons[widget] == hero then return end
-    widget:Image(hero and "panorama/images/heroes/" .. hero .. "_sm_psd.vtex_c" or "")
-    icons[widget] = hero
+-- Coalesce quick switches and defer all native image writes to the draw callback.
+local applied, queued, failed = {}, {}, {}
+local function portrait(widget, path)
+    if path and failed[path] then path = nil end
+    if not path and applied[widget] then path = portraits.genericperson end
+    if applied[widget] == path then queued[widget] = nil else queued[widget] = path end
+end
+
+local function flush_portrait()
+    local widget = queued[view.title] and view.title or next(queued)
+    if not widget then return end
+    local path = queued[widget]
+    queued[widget] = nil
+    if failed[path] or not widget.Image then return end
+    -- A failed native call must not be queued again on each roster refresh.
+    failed[path] = true
+    widget:Image(path)
+    failed[path] = nil
+    applied[widget] = path
 end
 
 local function tone(value)
@@ -327,24 +459,25 @@ local metrics = {
 }
 
 local profiles = {}
+local show_card
 local function make_view()
     local list = tab:Create(tr("roster"), Enum.GroupSide.Left)
     local card = tab:Create(tr("stats"), Enum.GroupSide.Right)
-    local v = { list = list, card = card, headers = {}, rows = { [2] = {}, [3] = {} }, cells = {} }
+    local v = { list = list, card = card, headers = {}, rows = { [2] = {}, [3] = {}, [4] = {} }, cells = {} }
     local function add_row(team, slot)
         local row = {}
         row.button = list:Button("Player " .. team .. "." .. slot, function()
             if row.id and selected ~= row.id then
                 selected = row.id
-                redraw()
+                show_card(players[selected])
             end
         end)
         v.rows[team][slot] = row
     end
     v.empty = list:Label("Waiting")
-    for team = 2, 3 do
+    for team = 2, 4 do
         v.headers[team] = list:Label("Team " .. team)
-        for slot = 1, 6 do add_row(team, slot) end
+        for slot = 1, (team == 4 and 12 or 6) do add_row(team, slot) end
     end
     v.title = card:Label("Selected player")
     v.score = card:Label("Trust", "\u{f3ed}")
@@ -359,6 +492,7 @@ local function make_view()
 end
 
 local function select_view()
+    queued = {}
     if view then
         visible(view.list, false)
         visible(view.card, false)
@@ -399,32 +533,33 @@ local function trust_text(p, t)
     return t.games < 20 and tr("too_few") or tr("insufficient")
 end
 
-local function show_card(p)
+show_card = function(p)
     local v, t = view, p and history[p.id]
     local has_stats = t ~= nil and not t.incomplete
     visible(v.card, p ~= nil)
-    visible(v.mark, p ~= nil and p.id > 0)
-    for _, cell in ipairs(v.cells) do visible(cell, has_stats) end
-    if not p then return end
+    if not p then queued[v.title] = nil; return end
+    portrait(v.title, p.image)
+    disable(v.mark, p.id <= 0)
     local name = p.short .. (p.own and tr("own") or "")
     caption(v.title, name)
     caption(v.score, trust_text(p, t))
-    portrait(v.title, p.image)
-    tooltip(v.title, (p.name or p.image) .. (p.id > 0 and "  •  ID " .. p.id or ""))
+    tooltip(v.title, p.name .. (p.id > 0 and "  •  ID " .. p.id or ""))
     local saved = db.flatix_player_marks
     local mark = saved and saved["id_" .. p.id]
     caption(v.mark, mark == 1 and "\a77DDB0" .. tr("trusted") or mark == 2 and "\aFF9868" .. tr("untrusted") or tr("unmarked"))
     tooltip(v.mark, tr("mark_tip"))
-    if not has_stats then return end
-    if t.lang ~= loc.language then
+    if has_stats and t.lang ~= loc.language then
         t.cells, t.lang = format_stats(t), loc.language
     end
-    for i, cell in ipairs(v.cells) do caption(cell, t.cells[i]) end
+    for i, cell in ipairs(v.cells) do
+        if has_stats then caption(cell, t.cells[i]) end
+        visible(cell, has_stats)
+    end
 end
 
 redraw = function()
     local v = view
-    local counts, available = { [2] = 0, [3] = 0 }, false
+    local counts, available = { [2] = 0, [3] = 0, [4] = 0 }, false
     for _, id in ipairs(order) do
         local p, t = players[id], history[id]
         local team = p.team
@@ -433,21 +568,21 @@ redraw = function()
         local row = v.rows[team][counts[team]]
         if row then
             row.id = id
-            local color = t and t.score and tone(t.score) or ""
-            local prefix = selected == id and "› " or ""
-            caption(row.button, color .. prefix .. p.short .. (p.own and tr("own") or ""))
-            tooltip(row.button, p.name or p.image)
             portrait(row.button, p.image)
+            local color = t and t.score and tone(t.score) or ""
+            caption(row.button, color .. p.short .. (p.own and tr("own") or ""))
+            tooltip(row.button, p.short ~= p.name and p.name or "")
             visible(row.button, true)
         end
     end
-    for team = 2, 3 do
-        local label = team == 2 and "\aEEC372" .. tr("king") or "\a86ACFF" .. tr("mother")
+    for team = 2, 4 do
+        local label = team == 4 and tr("unassigned") or team == 2 and "\aEEC372" .. tr("king") or "\a86ACFF" .. tr("mother")
         visible(v.headers[team], counts[team] > 0)
         caption(v.headers[team], label .. "   ·   " .. counts[team])
-        for slot = counts[team] + 1, 6 do
+        for slot = counts[team] + 1, #v.rows[team] do
             local row = v.rows[team][slot]
             row.id = nil
+            queued[row.button] = nil
             visible(row.button, false)
         end
     end
@@ -459,32 +594,139 @@ redraw = function()
     show_card(players[selected])
 end
 
+-- TopBarPlayer uses zero-based slots. Do not retain native panel handles.
+local function read_bar(slot)
+    local bar = panorama.get_panel_by_id("TopBarPlayer" .. slot)
+    if not bar or not bar:is_valid() then return end
+    local labels = bar:find_children_with_class_traverse("PlayerName")
+    local label = labels and labels[1]
+    if not label or not label:is_valid() then return end
+    local name = clean(label:get_text())
+    if name == "" or name == "{s:player_name}" then return end
+    if not bar:is_valid() then return end
+    local icon = bar:find_child_traverse("HeroImage")
+    local src = icon and icon:is_valid() and icon:get_image_src()
+    local key = type(src) == "string" and src:lower():gsub("\\", "/"):match("heroes/([%w_]+)")
+    if key then
+        key = key:gsub("_psd.*$", ""):gsub("_png.*$", ""):gsub("_sm$", ""):gsub("_mm$", ""):gsub("_card$", "")
+    end
+    return name, portrait_path(key)
+end
+
+local lookup
+local function start_lookup()
+    lookup = nil
+    if not (panorama and panorama.get_panel_by_id) then return end
+    for _, id in ipairs(order) do
+        if players[id].missing then
+            lookup = {slot = 0, slots = {}, counts = {}, names = {}}
+            return
+        end
+    end
+end
+
+local function lookup_step()
+    local q = lookup
+    if not q then return end
+    local slot = q.slot
+    q.slot = slot + 1
+    local name, image = read_bar(slot)
+    if name then
+        q.slots[slot] = {name = name, image = image}
+        if image then
+            q.counts[image] = (q.counts[image] or 0) + 1
+            q.names[image] = name
+        end
+    end
+    if q.slot < 12 then return end
+    lookup = nil
+    local counts, changed = {}, false
+    for _, p in pairs(players) do
+        if p.image then counts[p.image] = (counts[p.image] or 0) + 1 end
+    end
+    for _, p in pairs(players) do
+        if p.missing then
+            local row = q.slots[p.index]
+            local nick
+            if row and (not row.image or not p.image or row.image == p.image) then
+                nick = row.name
+            elseif counts[p.image] == 1 and q.counts[p.image] == 1 then
+                nick = q.names[p.image]
+            end
+            if nick then
+                p.name, p.short, p.missing = nick, short_name(nick, p.own), false
+                changed = true
+            end
+        end
+    end
+    if changed then redraw() end
+end
+
+-- One match only. IDs are strings because Umbrella stores numbers as floats.
+-- Keep UI strings and player names out of the persistent record.
+local match_cache
+local function restore_stats(current)
+    match_cache = nil
+    if not current or current <= 0 then return end
+    local key = tostring(current)
+    local saved = db.flatix_player_list_v1
+    if type(saved) == "userdata" or type(saved) == "table" then
+        if type(saved.to_table) == "function" then saved = saved:to_table() end
+        if saved.match == key then
+            match_cache = saved
+            for field, t in pairs(saved) do
+                local id = type(field) == "string" and tonumber(field:match("^id_(%d+)$"))
+                if id and id > 0 and type(t) == "table" then
+                    if t.empty == true then
+                        attempted[id], fetched[id] = true, true
+                    elseif t.incomplete == true then
+                        history[id], attempted[id], fetched[id] = {incomplete = true}, true, true
+                    elseif type(t.games) == "number" and t.games > 0 and t.games % 1 == 0
+                        and type(t.wins) == "number" and t.wins % 1 == 0
+                        and type(t.acc) == "number" and type(t.hs) == "number"
+                        and type(t.wr) == "number" and type(t.avg) == "number"
+                        and (t.kd == nil or type(t.kd) == "number")
+                        and (t.kda == nil or type(t.kda) == "number") then
+                        local stats = {games=t.games, wins=t.wins, acc=t.acc, hs=t.hs,
+                            wr=t.wr, avg=t.avg, kd=t.kd, kda=t.kda}
+                        rate(stats)
+                        history[id], attempted[id], fetched[id] = stats, true, true
+                    end
+                end
+            end
+            return
+        end
+    end
+    match_cache = { match = key }
+    db.flatix_player_list_v1 = match_cache
+end
+
+local function save_stats(requested)
+    if not match_cache then return end
+    for id in pairs(requested) do
+        local t = history[id]
+        match_cache["id_" .. id] = not t and {empty = true}
+            or t.incomplete and {incomplete = true}
+            or {games=t.games, wins=t.wins, acc=t.acc, hs=t.hs,
+                wr=t.wr, avg=t.avg, kd=t.kd, kda=t.kda}
+    end
+    db.flatix_player_list_v1 = match_cache
+end
+
+local incomplete_roster = true
 local function scan(current)
     if current ~= match then
         selected, match, history, fetched, pending, message = nil, current, {}, {}, nil, nil
         players, attempted, error_code = {}, {}, nil
+        restore_stats(current)
     end
-    local missing
-    players, order, missing = roster(players)
-    auto_due = #order > 0
-    lookup = missing and { slot = 0, names = {} } or nil
+    players, order, incomplete_roster = roster(players, current)
+    start_lookup()
+    auto_due = false
+    for _, id in ipairs(order) do
+        if id > 0 and not attempted[id] then auto_due = true; break end
+    end
     if not players[selected] then selected = order[1] end
-end
-
-local function lookup_step()
-    read_name(lookup.slot, lookup.names)
-    lookup.slot = lookup.slot + 1
-    if lookup.slot <= 12 then return end
-    local changed = false
-    for _, p in pairs(players) do
-        local name = lookup.names[p.image]
-        if not p.name and name and name ~= "" then
-            p.name, p.short = name, short_name(name, p.own)
-            changed = true
-        end
-    end
-    lookup = nil
-    if changed then redraw() end
 end
 
 update = function(automatic)
@@ -510,8 +752,9 @@ update = function(automatic)
             pending = nil
             if match ~= game_rules.match_id() then return end
             retry = chronos.nanotime() + ((code == 429 or code == 503) and 60 or 15)
-            local rows = ok and body and body:match("^%s*%[") and utils.json_decode(body)
-            if not rows then
+            local rows = code == 200 and ok and type(body) == "string"
+                and body:match("^%s*%[") and utils.json_decode(body)
+            if type(rows) ~= "table" then
                 message = code == 429 and "limit" or code == 403 and "denied"
                     or code == 0 and "offline" or ok and "invalid" or "error"
                 if message == "error" then error_code = code end
@@ -520,6 +763,7 @@ update = function(automatic)
                 for id in pairs(requested) do
                     history[id], fetched[id] = totals[id], true
                 end
+                save_stats(requested)
             end
             redraw()
         end)
@@ -535,19 +779,35 @@ callback.on_draw:set(function()
         next_version_check = now + 1800
         check_version()
     end
-    if not Menu.Opened() then opened = false; return end
+    if not Menu.Opened() then
+        opened, ready_at, lookup = false, nil, nil
+        return
+    end
+    -- Leave the menu opening frame free of roster reads and widget changes.
+    if not opened then
+        ready_at = ready_at or now + 0.25
+        if now < ready_at then return end
+    end
     if opened and now < next_check then
         if lookup then lookup_step() end
+        flush_portrait()
         return
     end
     next_check = now + 1
     local changed = loc.Update()
     if changed then select_view() end
     local current = game_rules.match_id()
-    if not opened or current ~= match or (#order == 0 and entity_list.local_pawn()) then
+    local missing = false
+    for _, p in pairs(players) do
+        if p.missing then missing = true; break end
+    end
+    -- Do not restart a 12-frame name scan at every one-second tick.
+    if not opened or current ~= match or (not lookup and (current == 0 or incomplete_roster or missing)) then
         local was_empty = #order == 0
         scan(current)
         if not was_empty or #order > 0 then changed = true end
+    elseif lookup then
+        lookup_step()
     end
     opened = true
     if retry > 0 and now >= retry then
@@ -556,5 +816,6 @@ callback.on_draw:set(function()
     end
     if changed then redraw() end
     if auto_due and not pending and retry == 0 then update(true) end
+    flush_portrait()
 end)
 -- end player_list
