@@ -4,7 +4,7 @@
 
 ]]
 
-local PLAYER_LIST_VERSION = "1.0.0"
+local PLAYER_LIST_VERSION = "1.0.1"
 local check_version
 do
     local base = "https://raw.githubusercontent.com/flatixxx/player-list/main/"
@@ -250,15 +250,16 @@ local function roster(previous)
     return players, order, missing
 end
 
-local section = Menu.Create("Miscellaneous", "", "Player List")
-section:Icon("\u{f0c0}")
-local tab = section:Create("Main")
-for _, name in ipairs({ "Игроки", "Профиль", "Личная отметка", "История матчей" }) do
-    local old = tab:Find(name)
-    if old then old:Visible(false) end
+local tab = Menu.Create("Player List", "", "Player List", "Main")
+tab:Parent():Parent():Parent():Icon("\u{f0c0}")
+local previous = Menu.Find("Miscellaneous", "", "Player List", "Main")
+if previous then
+    for _, name in ipairs({ "Игроки", "Профиль", "Личная отметка", "История матчей", "Player List",
+                            "Состав", "Статистика", "Roster", "Statistics" }) do
+        local old = previous:Find(name)
+        if old then old:Visible(false) end
+    end
 end
-local old_root = tab:Find("Player List")
-if old_root then old_root:Visible(false) end
 
 local players, order, history, fetched = {}, {}, {}, {}
 local selected, match, pending, message, error_code
