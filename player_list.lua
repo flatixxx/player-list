@@ -4,10 +4,10 @@
 
 ]]
 
-local PLAYER_LIST_VERSION = "1.0.1"
+local PLAYER_LIST_VERSION = "1.0.2"
 local check_version
 do
-    local base = "https://raw.githubusercontent.com/flatixxx/player-list/main/"
+    local base = "https://raw.githubusercontent.com/flatixxx/player-list/refs/heads/main/"
     local function version(s)
         local a, b, c = s:match("^v?(%d+)%.(%d+)%.(%d+)$")
         if not a or #a > 5 or #b > 5 or #c > 5 then return end
@@ -38,8 +38,10 @@ do
     end
     local function install(path, old, target, body)
         body = body:gsub("^\239\187\191", "")
-        if file_version(body) ~= target or not body:match("%-%- end player_list%s*$") then return end
-        if not load(body, "@player_list.lua", "t", {}) or read(path) ~= old then return end
+        if #body < 12000 or file_version(body) ~= target or not body:match("%-%- end player_list%s*$") then return end
+        if not body:find('Menu.Create("Player List"', 1, true) or not body:find("callback.on_draw:set(", 1, true) then return end
+        if type(load) == "function" and not load(body, "@player_list.lua", "t", {}) then return end
+        if read(path) ~= old then return end
         local temp, backup = path .. ".tmp", path .. ".bak"
         local f = io.open(temp, "wb")
         if not f then return end
@@ -54,7 +56,7 @@ do
         end
     end
     check_version = function()
-        if not (io and io.open and os and os.rename and os.remove and package and load) then return end
+        if not (io and io.open and os and os.rename and os.remove and package and package.path) then return end
         http.request(base .. "version.txt"):timeout(8):send(function(code, data, ok)
             if not ok or code ~= 200 or not data or #data > 64 then return end
             local target = version(data:match("^%s*(%S+)%s*$") or "")
